@@ -3529,10 +3529,11 @@ const settingsFallback = {};
 let appSettingsTableMissing = false;
 
 async function isSettingEnabled(key, defaultValue) {
-  if (appSettingsTableMissing) return key in settingsFallback ? settingsFallback[key] : defaultValue;
+  if (appSettingsTableMissing) return key === 'generation_enabled' ? false : (key in settingsFallback ? settingsFallback[key] : defaultValue);
   try {
     const { data, error } = await supabaseAdmin.from('app_settings').select('value').eq('key', key).maybeSingle();
     if (error) {
+      if (key === 'generation_enabled') return false; // Never spend when the pause setting cannot be read.
       if (error.code === 'PGRST205' || error.code === '42P01') {
         appSettingsTableMissing = true;
         console.warn(`⚠️  'app_settings' table not found — toggles are in-memory only until it's created. Run in Supabase:\n  CREATE TABLE IF NOT EXISTS app_settings (key text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz DEFAULT now());`);
@@ -3544,7 +3545,7 @@ async function isSettingEnabled(key, defaultValue) {
     settingsFallback[key] = enabled; // keep the fallback warm in case the table disappears mid-run
     return enabled;
   } catch {
-    return key in settingsFallback ? settingsFallback[key] : defaultValue;
+    return key === 'generation_enabled' ? false : (key in settingsFallback ? settingsFallback[key] : defaultValue);
   }
 }
 
@@ -4440,8 +4441,7 @@ async function generateAllNewsForTimeSlot(timeSlot, day = null, language = 'en',
   // true within seconds of a real run beginning, not ~19 minutes later when the full log
   // row used to land. Without this, "no log row yet" was indistinguishable from "never
   // started," and the watchdog would have triggered a duplicate run on top of one already
-  // in progress. Falls back to a plain insert-at-the-end if this fails for any reason —
-  // never let logging block generation itself.
+  // in progress. This write is mandatory: do not buy generation we cannot persist.
   let generationLogId = null;
   try {
     const { data: logRow, error: logErr } = await supabaseAdmin
@@ -4451,7 +4451,7 @@ async function generateAllNewsForTimeSlot(timeSlot, day = null, language = 'en',
     if (logErr) throw logErr;
     generationLogId = logRow.id;
   } catch (err) {
-    console.warn('Could not write start-of-run generation log:', err.message);
+    throw new Error('Generation stopped before provider calls: database write unavailable: ' + err.message);
   }
 
   // Arabic is Morning-only
