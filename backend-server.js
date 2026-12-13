@@ -1,3 +1,4 @@
+import {audioRetentionPlan} from './tts-retention.js';
 import {generationCosts} from './generation-costs.js';
 import {normalizeCurrencyText} from './currency-speech.js';
 import {createDailyIllustrations} from './daily-illustrations/service.js';
@@ -5752,32 +5753,30 @@ app.get('/admin/api/tts-cache/stats', async (req, res) => {
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
 
-app.post('/admin/api/tts-cache/cleanup', async (req, res) => {
-  try {
-    const days = Number(req.body?.days) > 0 ? Number(req.body.days) : 14;
-    const dryRun = req.body?.dryRun !== false; // default true — caller must explicitly pass false to actually delete
-    const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-
+let audioCleanupRunning = null;
+async function cleanupAudio(dryRun = true) {
+  if (audioCleanupRunning) return audioCleanupRunning;
+  audioCleanupRunning = (async () => {
     const files = await listAllTTSCacheFiles();
-    const stale = files.filter(f => new Date(f.created_at).getTime() < cutoff);
-    const totalBytes = stale.reduce((s, f) => s + (f.metadata?.size || 0), 0);
-
-    if (dryRun) {
-      return res.json({ dryRun: true, days, fileCount: stale.length, totalBytes });
+    const plan = await audioRetentionPlan({supabase:supabaseAdmin,files,cacheFile:ttsCacheFile,
+      storyScripts:raw=>parseStoriesForTTS(raw).map(buildStoryScript),recapScript:buildRecapScript});
+    if (!dryRun) for (let i=0;i<plan.stale.length;i+=100) {
+      const {error}=await supabaseAdmin.storage.from('tts-cache').remove(plan.stale.slice(i,i+100).map(f=>f.name));
+      if(error) throw Error('Audio cleanup failed: '+error.message);
     }
-
-    // Supabase's remove() takes a flat array of paths — batch to stay well under
-    // any request-size limit.
-    let deleted = 0;
-    for (let i = 0; i < stale.length; i += 500) {
-      const batch = stale.slice(i, i + 500).map(f => f.name);
-      const { error } = await supabaseAdmin.storage.from('tts-cache').remove(batch);
-      if (error) throw error;
-      deleted += batch.length;
-    }
-    res.json({ dryRun: false, days, fileCount: deleted, totalBytes });
-  } catch (error) { res.status(500).json({ error: error.message }); }
+    return {dryRun,days:14,fileCount:plan.stale.length,totalBytes:plan.totalBytes,protectedFiles:plan.protectedFiles};
+  })();
+  try {return await audioCleanupRunning;} finally {audioCleanupRunning=null;}
+}
+app.post('/admin/api/tts-cache/cleanup', async (req,res)=>{
+  try {res.json(await cleanupAudio(req.body?.dryRun!==false));}
+  catch(error){res.status(500).json({error:error.message});}
 });
+// Daily housekeeping also runs while news generation is paused. No provider calls.
+const audioCleanupTimer=setInterval(()=>cleanupAudio(false).catch(e=>console.warn(e.message)),24*3600000);
+audioCleanupTimer.unref();
+const audioCleanupStartup=setTimeout(()=>cleanupAudio(false).catch(e=>console.warn(e.message)),60000);
+audioCleanupStartup.unref();
 
 // ==========================================
 // ENDPOINT: SAVE EMAIL PREFERENCES
