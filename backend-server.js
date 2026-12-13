@@ -1,3 +1,4 @@
+import {createPaidAPIGuard} from './paid-api-guard.js';
 import {audioRetentionPlan} from './tts-retention.js';
 import {generationCosts} from './generation-costs.js';
 import {normalizeCurrencyText} from './currency-speech.js';
@@ -82,6 +83,25 @@ const supabaseAdmin = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
+
+// Capture native transport once. All existing modules/SDKs resolve guarded fetch.
+const paidAPIGuard=createPaidAPIGuard({fetchImpl:globalThis.fetch.bind(globalThis),
+ storageHost:new URL(process.env.SUPABASE_URL).hostname,
+ control:async()=>{
+   if(process.env.PAID_API_ENABLED!=='true')return false; // Separate server-side kill switch; cannot be enabled by a public UI request.
+   const {data,error}=await supabaseAdmin.from('app_settings').select('value').eq('key','generation_enabled').maybeSingle();
+   return !error && (data?.value===true || data?.value?.enabled===true);
+ },
+ healthy:async()=>{
+   const {error:readError}=await supabaseAdmin.from('api_usage').select('id').limit(1);
+   if(readError)throw Error('Paid API blocked: accounting unavailable');
+   const {error:writeError}=await supabaseAdmin.from('app_settings').upsert({key:'paid_api_health',value:{checked_at:new Date().toISOString()},updated_at:new Date().toISOString()});
+   if(writeError)throw Error('Paid API blocked: database not writable');
+   const {error:storageError}=await supabaseAdmin.storage.listBuckets();
+   if(storageError)throw Error('Paid API blocked: file storage unavailable');
+ }
+});
+globalThis.fetch=paidAPIGuard.fetch;
 
 // === Initialize Resend ===
 const resend = new Resend(process.env.RESEND_API_KEY);
@@ -2613,7 +2633,8 @@ async function buildCorpusContextPerCategory(category, day, language = 'en', tim
 const GENERATE_STORIES_CONTENT = true;
 
 // Every provider response is accounted for at the transport, before validation can fail.
-const trackUsage = createUsageWriter(supabaseAdmin);
+const writeUsage = createUsageWriter(supabaseAdmin);
+const trackUsage = async row => {const saved=await writeUsage(row);if(!saved)paidAPIGuard.stop('accounting_write_failed');return saved;};
 const fetchAnthropic = createTrackedAnthropicFetch({ trackUsage });
 const storyAnimations = createStoryAnimations({
   enabled: false, // Roy reserved Anthropic credit for news; illustrated prototypes use image generation + Remotion.
@@ -3529,11 +3550,11 @@ const settingsFallback = {};
 let appSettingsTableMissing = false;
 
 async function isSettingEnabled(key, defaultValue) {
-  if (appSettingsTableMissing) return key === 'generation_enabled' ? false : (key in settingsFallback ? settingsFallback[key] : defaultValue);
+  if (appSettingsTableMissing) return ['generation_enabled','evening_auto_enabled'].includes(key) ? false : (key in settingsFallback ? settingsFallback[key] : defaultValue);
   try {
     const { data, error } = await supabaseAdmin.from('app_settings').select('value').eq('key', key).maybeSingle();
     if (error) {
-      if (key === 'generation_enabled') return false; // Never spend when the pause setting cannot be read.
+      if (['generation_enabled','evening_auto_enabled'].includes(key)) return false; // Never spend when the pause setting cannot be read.
       if (error.code === 'PGRST205' || error.code === '42P01') {
         appSettingsTableMissing = true;
         console.warn(`⚠️  'app_settings' table not found — toggles are in-memory only until it's created. Run in Supabase:\n  CREATE TABLE IF NOT EXISTS app_settings (key text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz DEFAULT now());`);
@@ -3545,36 +3566,29 @@ async function isSettingEnabled(key, defaultValue) {
     settingsFallback[key] = enabled; // keep the fallback warm in case the table disappears mid-run
     return enabled;
   } catch {
-    return key === 'generation_enabled' ? false : (key in settingsFallback ? settingsFallback[key] : defaultValue);
+    return ['generation_enabled','evening_auto_enabled'].includes(key) ? false : (key in settingsFallback ? settingsFallback[key] : defaultValue);
   }
 }
 
 async function setSettingEnabled(key, enabled) {
-  settingsFallback[key] = enabled;
-  try {
-    const { error } = await supabaseAdmin.from('app_settings').upsert({ key, value: { enabled }, updated_at: new Date().toISOString() });
-    if (error) {
-      appSettingsTableMissing = true;
-      return { persisted: false, warning: "Saved for this session only — 'app_settings' table doesn't exist yet." };
-    }
-    appSettingsTableMissing = false;
-    return { persisted: true };
-  } catch (err) {
-    return { persisted: false, warning: err.message };
-  }
+  if(enabled&&['generation_enabled','evening_auto_enabled'].includes(key)&&process.env.PAID_API_ENABLED!=='true')throw Error('Paid API spending is disabled on the server; generation cannot be enabled');
+  if(key==='generation_enabled'&&!enabled)paidAPIGuard.stop('generation_paused');
+  const {error}=await supabaseAdmin.from('app_settings').upsert({key,value:{enabled},updated_at:new Date().toISOString()});
+  if(error){if(['generation_enabled','evening_auto_enabled'].includes(key))settingsFallback[key]=false;throw Error('Setting could not be saved; generation remains blocked');}
+  settingsFallback[key]=enabled;appSettingsTableMissing=false;
+  if(key==='generation_enabled'&&enabled)paidAPIGuard.reset();
+  return {persisted:true};
 }
 
 const isAuditEnabled       = () => isSettingEnabled('audit_enabled', true);
 const setAuditEnabled      = (enabled) => setSettingEnabled('audit_enabled', enabled);
-// Default true — this switch is for deliberately pausing generation on non-testing
-// days, not something that should silently start the pipeline off for anyone who
-// hasn't touched it yet.
-const isGenerationEnabled  = () => isSettingEnabled('generation_enabled', true);
+// Spending defaults off. Only explicit persisted approval plus server permission enables it.
+const isGenerationEnabled  = async () => process.env.PAID_API_ENABLED==='true' && !paidAPIGuard.status().blocked && await isSettingEnabled('generation_enabled', false);
 const setGenerationEnabled = (enabled) => setSettingEnabled('generation_enabled', enabled);
 // Narrower than the master switch above: only affects the *automated* Evening trigger
 // (the scheduled GitHub Actions cron and the watchdog's self-correct) — manual "Generate
-// Evening" clicks from the admin dashboard still work while this is off. Default true.
-const isEveningAutoEnabled  = () => isSettingEnabled('evening_auto_enabled', true);
+// Evening" clicks from the admin dashboard still require the master spending gate.
+const isEveningAutoEnabled  = async () => process.env.PAID_API_ENABLED==='true' && await isSettingEnabled('evening_auto_enabled', false);
 
 // Which retrieval path generation uses. Default true — the corpus lanes are what's in
 // production now — with a switch back to Serper-only if a run goes wrong, since this changes
@@ -5666,7 +5680,7 @@ app.post('/admin/api/retrieval/toggle', async (req, res) => {
 app.get('/admin/api/generation/status', async (req, res) => {
   try {
     const enabled = await isGenerationEnabled();
-    res.json({ enabled, persisted: !appSettingsTableMissing });
+    res.json({ enabled, persisted: !appSettingsTableMissing, spendingGuard:{serverEnabled:process.env.PAID_API_ENABLED==='true',...paidAPIGuard.status()} });
   } catch (error) { res.status(500).json({ error: error.message }); }
 });
 

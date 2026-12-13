@@ -472,3 +472,18 @@ front presentation epochv2 allows shared neutral-text/readability updates. Runti
 content-hashed/immutable. Pending alias with a changed evidence key replaces old ready art.
 Stats expose only policy, short Render commit revision, counts and fixed failure enums;
 private diagnostics/claims and usage history remain in Storage.
+
+## Paid API safety (December 13 incident)
+Both persisted generation flags and both GitHub generation workflows are OFF.
+Never re-enable them without Roy's explicit request. Paid provider traffic is guarded
+centrally through paid-api-guard.js installed on global fetch BEFORE provider factories.
+PAID_API_ENABLED must explicitly equal true on the server AND generation_enabled must
+be explicitly true in the database. Missing/failed settings, read/write/storage checks,
+accounting failures, provider errors and ambiguous network failures block spending.
+Retries, pilots and TTS cache misses use this same gate. Cached media remain readable.
+Unknown authenticated outbound APIs and unknown non-GET outbound endpoints are rejected;
+register new paid providers in this gate, never bypass it or use a separate transport.
+Settings can never report successful persistence if the write failed. No startup helper
+may enable flags. Pausing aborts active requests best-effort; already accepted provider
+requests can still incur a charge. Restart clears local breakers but never grants spending
+permission. Do not remove mandatory generation-log writes or the fail-closed defaults.
