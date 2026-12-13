@@ -198,6 +198,7 @@ test('daily recaps publish only from verified digests and clear withheld text', 
     let called = 0;
     const result = await runInNewContext(`(async()=>{${block};return {briefing,briefingSources}})()`, {
       gate: true, auditResult: { checked: verified }, category: 'World News', targetDay: '2026-10-25', timeSlot: 'Morning', digestContent: 'verified facts', language: 'en', console,
+      eveningCheckpoint: async (_meta,_stage,_input,work)=>work(),
       generateBriefing: async () => { called++; return 'Short daily recap.'; },
       groundBriefing: async () => ({ briefing: 'Checked recap.', report: {} }),
       attributeRecap: async () => ['source'],

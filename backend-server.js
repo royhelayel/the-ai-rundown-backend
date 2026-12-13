@@ -1,3 +1,4 @@
+import {createEveningCheckpoints} from './evening-checkpoints.js';
 import {createPaidAPIGuard} from './paid-api-guard.js';
 import {audioRetentionPlan} from './tts-retention.js';
 import {generationCosts} from './generation-costs.js';
@@ -2633,6 +2634,7 @@ async function buildCorpusContextPerCategory(category, day, language = 'en', tim
 const GENERATE_STORIES_CONTENT = true;
 
 // Every provider response is accounted for at the transport, before validation can fail.
+const eveningCheckpoint=createEveningCheckpoints({supabase:supabaseAdmin,revision:process.env.RENDER_GIT_COMMIT||'evening-reuse-v1',onStorageFailure:()=>paidAPIGuard.stop('checkpoint_storage_failure')});
 const writeUsage = createUsageWriter(supabaseAdmin);
 const trackUsage = async row => {const saved=await writeUsage(row);if(!saved)paidAPIGuard.stop('accounting_write_failed');return saved;};
 const fetchAnthropic = createTrackedAnthropicFetch({ trackUsage });
@@ -3034,7 +3036,7 @@ No Coverage lines and no Sources section in the cards. The grounding rules apply
   const linkFixes = [];
   const writeBatch = async (ctx, urls, label) => {
     const prefix = `SEARCH RESULTS (ground truth):\n${ctx}`;
-    const { text, truncated } = await callClaudeComplete(prompt + cardsRider, 16000, { label, cachedPrefix: prefix, details: { category, timeSlot, language, contentType: firstBatch ? 'digest' : 'digest_reserve' } });
+    const { text, truncated } = await eveningCheckpoint({category,day,timeSlot,language},'writer',{prefix,prompt:prompt+cardsRider},()=>callClaudeComplete(prompt + cardsRider, 16000, { label, cachedPrefix: prefix, details: { category, timeSlot, language, contentType: firstBatch ? 'digest' : 'digest_reserve' } }));
     const [digestPart, cardsPart = ''] = text.split(/\n?={3,}CARDS={3,}\n?/);
     const digest = filterCoverageTier1(cleanRawSummary(digestPart), isRegional ? category : null);
     const cards = cardsPart.trim() ? cleanRawSummary(cardsPart) : null;
@@ -4169,22 +4171,32 @@ async function generateAndStoreCategoryWork(category, targetDay, timeSlot, langu
   // no Morning digest (Morning never ran that day) Evening is an ordinary edition.
   let morning = null;
   if (timeSlot === 'Evening') {
-    const { data: morningRow } = await supabaseAdmin
+    const { data: morningRow, error: morningError } = await supabaseAdmin
       .from('news_summaries')
-      .select('content, stories_content, source_articles, retrieval_stats')
+      .select('content, stories_content, source_articles, retrieval_stats, briefing, briefing_sources, audit_result, lead_image_url')
       .eq('category', category).eq('day', targetDay).eq('time_slot', 'Morning').eq('language', language)
       .is('user_id', null).is('shared_key', null)
       .maybeSingle();
+    if(morningError)throw Error('Cannot read morning edition safely; evening generation stopped');
     if (morningRow?.content) {
       const urls = new Set();
       for (const a of Object.values(morningRow.source_articles || {})) if (a?.url) urls.add(a.url);
       for (const st of morningRow.retrieval_stats?.stories || []) for (const m of st.members || []) if (m.url) urls.add(m.url);
       for (const m of morningRow.content.matchAll(/\]\((https?:\/\/[^)\s]+)\)/g)) urls.add(m[1]);
-      morning = { digest: morningRow.content, cards: morningRow.stories_content || null, urls };
+      morning = { digest: morningRow.content, cards: morningRow.stories_content || null, urls, row:morningRow };
     }
   }
 
   const gen = await generateNews(category, targetDay, timeSlot, 3, null, null, language, morning);
+  const reuseMorning = async () => {
+    const row=morning.row;
+    await storeNews(category,targetDay,timeSlot,row.content,null,null,row.stories_content,row.source_articles,language,row.briefing||'',row.lead_image_url,row.audit_result,{...row.retrieval_stats,eveningReuse:{newStories:0,reusedMorning:true}});
+    await saveBriefingSources(category,targetDay,timeSlot,language,row.briefing_sources||null);
+    return {reusedMorning:true,newStories:0};
+  };
+  const morningAudit=morning?.row?.audit_result;
+  const morningVerified=morningAudit?.checked&&!morningAudit.error&&!morningAudit.recheckError&&(!morningAudit.reserveCheck||(morningAudit.reserveCheck.checked&&!morningAudit.reserveCheck.error&&!morningAudit.reserveCheck.recheckError));
+  if(morningVerified&&!parseDoc(gen.summary).stories.length)return reuseMorning();
   const { sourceArticles, retrievalStats } = gen;
   let digestContent = gen.summary;
   let storiesContent = gen.cards || null;
@@ -4208,7 +4220,8 @@ async function generateAndStoreCategoryWork(category, targetDay, timeSlot, langu
   const gate = await isAuditEnabled();
   let auditResult = null;
   if (gate && hasStories(digestContent)) {
-    const g = await groundDigest({ category, timeSlot, language, digest: digestContent, cards: storiesContent, prefix: sourcesPrefix });
+    const auditInput={category,timeSlot,language,digest:digestContent,cards:storiesContent,prefix:sourcesPrefix};
+    const g = await eveningCheckpoint({category,day:targetDay,timeSlot,language},'checked-stories',auditInput,async()=>{const checked=await groundDigest(auditInput);if(!checked.report?.checked||checked.report.error||checked.report.recheckError)throw Error('Evening story check incomplete');return checked;});
     digestContent = g.digest; storiesContent = g.cards; auditResult = g.report;
   }
 
@@ -4239,6 +4252,9 @@ async function generateAndStoreCategoryWork(category, targetDay, timeSlot, langu
     }
   }
 
+  if(morningVerified&&!parseDoc(digestContent).stories.length&&auditResult?.checked&&!auditResult.error&&!auditResult.recheckError)return reuseMorning();
+
+  const newAudioContent=storiesContent||digestContent;
   // Evening: what is new goes on top, marked New; Morning's stories follow exactly as published.
   if (morning) {
     const N = parseDoc(digestContent), M = parseDoc(morning.digest);
@@ -4294,12 +4310,13 @@ async function generateAndStoreCategoryWork(category, targetDay, timeSlot, langu
     auditResult.briefing = { checked: false, passed: false, withheld: true, error: 'Source digest was not fully verified' };
   } else {
     try {
-      const candidate = await generateBriefing(category, targetDay, timeSlot, digestContent, language);
-      const gb = await groundBriefing({ category, timeSlot, language, briefing: candidate, digest: digestContent });
+      const meta={category,day:targetDay,timeSlot,language};
+      const candidate = await eveningCheckpoint(meta,'recap-draft',{digestContent},()=>generateBriefing(category,targetDay,timeSlot,digestContent,language));
+      const gb = await eveningCheckpoint(meta,'checked-recap',{digestContent,candidate},()=>groundBriefing({category,timeSlot,language,briefing:candidate,digest:digestContent}));
       briefing = gb.briefing;
       auditResult.briefing = gb.report;
       if (briefing) {
-        briefingSources = gb.sources || await attributeRecap({ category, timeSlot, language, recap: briefing, digest: digestContent });
+        briefingSources = gb.sources || await eveningCheckpoint(meta,'recap-attribution',{briefing,digestContent},()=>attributeRecap({category,timeSlot,language,recap:briefing,digest:digestContent}));
         auditResult.briefing.attributed = !!briefingSources;
       }
     } catch (err) {
@@ -4353,7 +4370,7 @@ async function generateAndStoreCategoryWork(category, targetDay, timeSlot, langu
   // cards — so record that, once. Recording the digest as well paid for audio nobody plays.
   if (language === 'en') {
     const which = storiesContent ? 'stories' : 'digest';
-    pregenerateTTSForContent(storiesContent || digestContent, `${category} / ${timeSlot} / ${which}`, { category, timeSlot, language }).catch(err =>
+    pregenerateTTSForContent(morning ? newAudioContent : (storiesContent || digestContent), `${category} / ${timeSlot} / ${which}`, { category, timeSlot, language }).catch(err =>
       console.warn(`TTS pre-gen (${which}) failed for ${category}:`, err.message)
     );
   }

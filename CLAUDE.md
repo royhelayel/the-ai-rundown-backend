@@ -487,3 +487,15 @@ Settings can never report successful persistence if the write failed. No startup
 may enable flags. Pausing aborts active requests best-effort; already accepted provider
 requests can still incur a charge. Restart clears local breakers but never grants spending
 permission. Do not remove mandatory generation-log writes or the fail-closed defaults.
+
+## Evening cost reuse
+Evening writes/checks additions before merging the immutable morning stories. If no
+verified additions exist, copy the verified morning recap, sources and audit without
+rewriting or synthesizing them. An unreadable morning query is an error, never permission
+to generate a replacement full edition. New/changed facts still require the full checks.
+Evening writer/check/recap/attribution stages checkpoint exact inputs, edition, language
+and deployment policy in PRIVATE news-generation-checkpoints. Changed evidence cannot
+reuse a prior result. Storage failure aborts and trips the spending guard; no startup
+paid calls or changes to generation flags. Morning is unaffected. Synthesise only new
+cards in Evening; existing content-addressed audio/art remains reusable. Do not enable
+additional illustration categories or Arabic as part of this cost optimization.
