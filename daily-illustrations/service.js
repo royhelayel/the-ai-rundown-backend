@@ -27,7 +27,7 @@ export function illustrationStore(supabase){let prepared;const bucket=supabase.s
 };}
 export function createDailyIllustrations({supabase,parseStories,store=illustrationStore(supabase),fetchImpl=fetch,trackUsage=async()=>{},now=Date.now,enabled=process.env.LOCAL_PREVIEW!=='1'&&process.env.WORLD_ILLUSTRATIONS_ENABLED!=='false',hasKey=()=>!!process.env.OPENAI_API_KEY,maxJobs=24,repairReviews=true,logger=console,trial=null}){
  const categories=[...new Set(['World News',...(trial?.categories||[])])];
- let draining,blocked=false,timer;const cache=new Map();
+ let draining,blocked=false,timer;const cache=new Map(),sourceIndexes=new Map();
  const paperImage=createPaperCache(id=>store.bytes(id),{readPrepared:store.paperBytes&&((id)=>store.paperBytes(id)),writePrepared:store.savePaper&&((id,bytes)=>store.savePaper(id,bytes))});
  const remember=(key,value)=>{if(cache.size>=256)cache.delete(cache.keys().next().value);cache.set(key,value);return value;};
  const asset=async key=>cache.get(key)||await store.get(`assets/${key}.json`).then(a=>[VERSION,'world-illustration-low-v1'].includes(a?.version)?remember(key,a):null);
@@ -94,9 +94,31 @@ export function createDailyIllustrations({supabase,parseStories,store=illustrati
   }}void drain();}
  async function queueEdition(category,day,timeSlot,language){if(!enabled||!hasKey()||!categories.includes(category)||language!=='en')return;const {data,error}=await supabase.from('news_summaries').select(columns).eq('category',category).eq('day',day).eq('time_slot',timeSlot).eq('language',language).is('user_id',null).is('shared_key',null);if(error)throw Error('Artwork edition unavailable');await queueRows(data||[]);}
  async function reconcileLatest(){if(!enabled||!hasKey())return;const {data,error}=await supabase.from('news_summaries').select(columns).in('category',categories).eq('language','en').in('time_slot',['Morning','Evening','Daily']).gte('day',new Date(now()-7*864e5).toISOString().slice(0,10)).lte('day',spendDay(now())).is('user_id',null).is('shared_key',null).order('day',{ascending:false}).limit(384);if(error)throw Error('Artwork catch-up unavailable');const rows=(data||[]).filter(verified);const day=rows[0]?.day;await queueRows(rows.filter(r=>r.day===day));}
+ // A daily recap can combine two reports into one attributed paragraph. Its
+ // published lead headline identifies the same approved artwork as the full card;
+ // arbitrary client text and unverified attribution maps cannot create aliases.
+ async function recapAlias(meta,text){
+  if(!supabase)return null;
+  const scope=JSON.stringify([meta.category,meta.day,meta.language]);let item=sourceIndexes.get(scope);
+  if(!item||item.expires<now()){
+   const promise=(async()=>{
+    const {data,error}=await supabase.from('news_summaries').select(columns).eq('category',meta.category).eq('day',meta.day).eq('language',meta.language).in('time_slot',['Morning','Evening','Daily']).is('user_id',null).is('shared_key',null);
+    if(error)throw Error('Recap artwork sources unavailable');const index=new Map();
+    const title=t=>String(t||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+    for(const row of data||[]){if(!verified(row))continue;let parts=row.briefing_sources;if(typeof parts==='string')try{parts=JSON.parse(parts);}catch{parts=null;}
+     if(!Array.isArray(parts)||!parts.length||!parts.every(p=>typeof p?.text==='string')||normalize(parts.map(p=>p.text).join(' '))!==normalize(row.briefing))continue;
+     const jobs=prepareJobs(row,parseStories,{allowed:categories,fallbackToHeadline:true});
+     for(const part of parts){const lead=part.stories?.[0]?.headline;if(!lead)continue;const job=jobs.find(j=>title(j.headline)===title(lead));if(job)index.set(normalize(part.text),{text:normalize(part.text),key:artworkKey(job.shortText)});}
+    }return index;
+   })();
+   item={promise,expires:now()+60000};if(sourceIndexes.size>=32)sourceIndexes.delete(sourceIndexes.keys().next().value);sourceIndexes.set(scope,item);
+   promise.catch(()=>{if(sourceIndexes.get(scope)===item)sourceIndexes.delete(scope);});
+  }
+  return (await item.promise).get(normalize(text))||null;
+ }
  async function lookup(meta,text){
   if(!enabled||!categories.includes(meta.category)||meta.language!=='en')return null;
-  const row=await store.get(aliasPath(meta,text));if(!row||row.text!==normalize(text))return null;
+  let row=await store.get(aliasPath(meta,text));if(!row||row.text!==normalize(text))row=await recapAlias(meta,text);if(!row)return null;
   const recovery=await store.get(`recoveries/${row.key}.json`),current=await asset(recovery?.key||row.key);
   const value=current||(row.fallbackKey?await asset(row.fallbackKey):null);
   if(value){let imageUrl;try{imageUrl=await store.deliveryURL?.(value.key);}catch{}

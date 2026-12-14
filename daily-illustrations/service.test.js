@@ -53,6 +53,18 @@ test('direct storage delivery is exposed only for approved assets; signing failu
  const rejected=fixture({qualityConcerns:['Overlapping labels']});rejected.store.deliveryURL=async()=>{throw Error('Must not sign withheld artwork');};
  await rejected.service.queueRows([row]);await rejected.service.drain();assert.equal((await rejected.service.lookup(row,short)).artifact,null);
 });
+test('a published combined recap reuses its lead story artwork without paid calls or bypassing withholding',async()=>{
+ const combined=short+' Leaders also discussed another issue.';
+ const edition={...row,briefing:combined,briefing_sources:[{text:combined,stories:[{headline:'Proposed trade deal'},{headline:'Another report'}]}]};
+ let reads=0;const query={select(){return this;},eq(){return this;},in(){return this;},is(){return this;},then(resolve){reads++;return Promise.resolve({data:[edition],error:null}).then(resolve);}};
+ const supabase={from:()=>query},parseStories=()=>[{headline:'Proposed trade deal',summary:short}],f=fixture({supabase,parseStories});await f.service.queueRows([edition]);await f.service.drain();
+ const original=await f.service.lookup(edition,short),recap=await f.service.lookup(edition,combined);
+ assert.equal(recap.artifact.id,original.artifact.id);assert.equal(f.calls.length,3);
+ assert.equal(await f.service.lookup(edition,'Unpublished client-written text.'),null);assert.equal(reads,1);
+ const rejected=fixture({supabase,parseStories,qualityConcerns:['Unsupported image']});await rejected.service.queueRows([edition]);await rejected.service.drain();
+ assert.equal((await rejected.service.lookup(edition,combined)).artifact,null);
+ edition.audit_result={checked:false};const unchecked=fixture({supabase});assert.equal(await unchecked.service.lookup(edition,combined),null);
+});
 
 test('a withheld image gets exactly one budgeted, correction-aware repair and never bypasses review',async()=>{
  const f=fixture({repairReviews:true,qualityConcerns:['Labels overlap']});await f.service.queueRows([row]);await f.service.drain();await f.service.drain();

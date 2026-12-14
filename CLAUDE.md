@@ -518,3 +518,6 @@ read-only image route; no AI call is involved. Lookup may return a six-hour sign
 for that approved derivative, cached server-side for one hour. Withheld claims never
 receive delivery links. The original backend image route remains the fallback. Keep
 paid generation flags off; delivery preparation is not permission to regenerate images.
+Combined Shorter brief paragraphs resolve read-only to their published lead story's
+approved artifact when no exact text alias exists. Only checked shared daily rows with
+an exact complete attribution map qualify; arbitrary text cannot obtain this fallback.
