@@ -521,3 +521,16 @@ paid generation flags off; delivery preparation is not permission to regenerate 
 Combined Shorter brief paragraphs resolve read-only to their published lead story's
 approved artifact when no exact text alias exists. Only checked shared daily rows with
 an exact complete attribution map qualify; arbitrary text cannot obtain this fallback.
+
+## Family- and tone-aware illustration review
+Review policy family-tone-review-v1 uses strict structured findings and requires the
+reviewer's family/tone to match the approved direction (sensitive sources require serious
+treatment, including dies/died obituary wording). Editorial objects can be static; anime
+faces or playful expression are never required for editorial-cartoon/data-process images.
+Only style_preference findings become advisoryNotes and do not trigger repair or withholding.
+Accuracy/attribution issues remain visualConcerns; readability, major composition defects,
+inappropriate tone and genuine family mismatch remain blocking qualityConcerns. Unknown,
+contradictory or malformed new reviews fail closed. Policy is stored on review claims and
+reported in status. Existing artwork keys and approved images stay valid; prior withheld
+images are NOT automatically approved or regenerated. Paid switches remain off. Tests use
+stubbed provider output; a live re-review still needs explicitly authorized paid execution.
