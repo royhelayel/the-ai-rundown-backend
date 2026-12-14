@@ -8,3 +8,11 @@ test('dark or colored canvases are not guessed away',()=>{const input=picture([4
 test('a processed image shows exactly the frame color through its paper on either theme',()=>{const p=PNG.sync.read(transparentPaper(picture()).bytes);for(const frame of [[247,246,235],[16,17,19]]){const alpha=p.data[3]/255;assert.deepEqual(frame.map((v,c)=>Math.round(p.data[c]*alpha+v*(1-alpha))),frame);}});
 test('concurrent reads share processing and failures can retry',async()=>{let calls=0,fail=true;const load=createPaperCache(async()=>{calls++;if(fail)throw Error('offline');return picture();});await assert.rejects(load('a'));fail=false;const [a,b]=await Promise.all([load('a'),load('a')]);assert.equal(a,b);assert.equal(calls,2);assert.equal(await load('a'),a);assert.equal(calls,2);});
 test('bounded cache evicts old decoded derivatives',async()=>{let calls=0;const size=transparentPaper(picture()).bytes.length;const load=createPaperCache(async()=>{calls++;return picture();},{maxBytes:size});await load('a');await load('b');await load('a');assert.equal(calls,3);});
+test('prepared transparent files survive restarts without re-downloading or processing originals',async()=>{
+ const saved=new Map();let originals=0;
+ const options={readPrepared:async id=>saved.get(id),writePrepared:async(id,bytes)=>saved.set(id,bytes)};
+ const original=async()=>{originals++;return picture();};
+ const first=await createPaperCache(original,options)('a');
+ const afterRestart=await createPaperCache(original,options)('a');
+ assert.equal(originals,1);assert.deepEqual(afterRestart.bytes,first.bytes);assert.equal(afterRestart.processed,true);
+});

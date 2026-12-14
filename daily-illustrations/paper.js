@@ -31,12 +31,14 @@ export function transparentPaper(bytes){
  return{bytes:PNG.sync.write(image),processed:true};
 }
 
-export function createPaperCache(readBytes,{maxBytes=24*1024*1024}={}){
+export function createPaperCache(readBytes,{maxBytes=24*1024*1024,readPrepared,writePrepared}={}){
  const ready=new Map(),pending=new Map();let retained=0;
  return async id=>{
   if(ready.has(id)){const value=ready.get(id);ready.delete(id);ready.set(id,value);return value;}
   if(pending.has(id))return pending.get(id);
-  const request=(async()=>{const bytes=await readBytes(id);if(!bytes)return null;const value=transparentPaper(bytes);
+  const request=(async()=>{let prepared;try{prepared=await readPrepared?.(id);}catch{}
+   const bytes=prepared||await readBytes(id);if(!bytes)return null;const value=prepared?{bytes,processed:true}:transparentPaper(bytes);
+   if(!prepared&&value.processed)try{await writePrepared?.(id,value.bytes);}catch{}
    if(value.bytes.length<=maxBytes){while(retained+value.bytes.length>maxBytes&&ready.size){const oldest=ready.keys().next().value;retained-=ready.get(oldest).bytes.length;ready.delete(oldest);}ready.set(id,value);retained+=value.bytes.length;}return value;
   })();pending.set(id,request);
   try{return await request;}finally{pending.delete(id);}

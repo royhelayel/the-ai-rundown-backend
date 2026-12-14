@@ -510,3 +510,11 @@ Limit:216 image jobs including bounded repairs, same review gates and $.03/job r
 Do not enable GitHub workflows or evening automation. At trial end disable master spending
 and mark trial complete; never restart the full run to repair one failed category.
 Recorded Voyage embeddings and delayed illustration costs are included in trial accounting.
+
+## Illustration delivery (December 14)
+Approved transparent PNG derivatives persist privately under paper-v1/ and are prepared
+before future artwork is published. Existing approved images prepare on their normal
+read-only image route; no AI call is involved. Lookup may return a six-hour signed URL
+for that approved derivative, cached server-side for one hour. Withheld claims never
+receive delivery links. The original backend image route remains the fallback. Keep
+paid generation flags off; delivery preparation is not permission to regenerate images.

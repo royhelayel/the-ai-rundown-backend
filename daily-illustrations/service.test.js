@@ -44,6 +44,15 @@ test('transparent image delivery is opt-in, cached, and never modifies the store
  const second=response();await route({params:{id},query:{paper:'transparent-v1'}},second);assert.equal(downloads,1);assert.equal(second.body,first.body);
  const raw=response();await route({params:{id},query:{}},raw);assert.equal(raw.body,original);assert.equal(PNG.sync.read(raw.body).data[3],255);
 });
+test('direct storage delivery is exposed only for approved assets; signing failure keeps the backend fallback',async()=>{
+ const f=fixture();let signed=0;f.store.deliveryURL=async key=>{signed++;return `https://project.supabase.co/approved/${key}`;};
+ await f.service.queueRows([row]);await f.service.drain();
+ assert.match((await f.service.lookup(row,short)).artifact.imageUrl,/project.supabase.co/);assert.equal(signed,1);
+ f.store.deliveryURL=async()=>{throw Error('signing offline');};
+ assert.equal((await f.service.lookup(row,short)).status,'ready');assert.equal((await f.service.lookup(row,short)).artifact.imageUrl,undefined);
+ const rejected=fixture({qualityConcerns:['Overlapping labels']});rejected.store.deliveryURL=async()=>{throw Error('Must not sign withheld artwork');};
+ await rejected.service.queueRows([row]);await rejected.service.drain();assert.equal((await rejected.service.lookup(row,short)).artifact,null);
+});
 
 test('a withheld image gets exactly one budgeted, correction-aware repair and never bypasses review',async()=>{
  const f=fixture({repairReviews:true,qualityConcerns:['Labels overlap']});await f.service.queueRows([row]);await f.service.drain();await f.service.drain();

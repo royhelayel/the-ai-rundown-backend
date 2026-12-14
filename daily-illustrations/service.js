@@ -12,19 +12,24 @@ const aliasPath=(meta,text)=>'aliases/'+hash(JSON.stringify([meta.category,meta.
 export const tokenCost=(stage,u={})=>stage==='image'?(((u.input_tokens_details?.text_tokens??u.input_tokens??0)*5)+(u.input_tokens_details?.image_tokens||0)*8+(u.output_tokens||0)*30)/1e6:((u.input_tokens||0)+(u.output_tokens||0)*5)/1e6;
 export const imagePrompt=familyPrompt;
 const responseJSON=data=>{if(data.status!=='completed')throw Error('incomplete_response');const text=(data.output||[]).filter(x=>x.type==='message').flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('');return JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g,''));};
-export function illustrationStore(supabase){let prepared;const bucket=supabase.storage.from(BUCKET);return{
+export function illustrationStore(supabase){let prepared;const bucket=supabase.storage.from(BUCKET),delivery=new Map();return{
  prepare(){return prepared||=(async()=>{const {error}=await supabase.storage.createBucket(BUCKET,{public:false,allowedMimeTypes:['application/json','image/png'],fileSizeLimit:20000000});if(error&&!/already exists|duplicate/i.test(error.message))throw Error('Artwork storage unavailable');})();},
  async get(path){const {data,error}=await bucket.download(path,{cacheNonce:randomUUID()},{cache:'no-store'});if(!data){if(error&&!/not found|does not exist|404/i.test(error.message||''))throw Error('Artwork storage read failed');return null;}return JSON.parse(await data.text());},
  async put(path,value,{exclusive=false}={}){const {error}=await bucket.upload(path,Buffer.from(JSON.stringify(value)),{contentType:'application/json',upsert:!exclusive,cacheControl:'0'});if(!error)return true;if(exclusive&&/already exists|duplicate|resource.*exists/i.test(error.message||''))return false;throw Error('Artwork storage write failed');},
  async image(key,bytes){const {error}=await bucket.upload(`images/${key}.png`,bytes,{contentType:'image/png',upsert:false,cacheControl:'31536000'});if(error&&!/already exists|duplicate/i.test(error.message))throw Error('Artwork image write failed');},
  async bytes(key){const {data}=await bucket.download(`images/${key}.png`);return data?Buffer.from(await data.arrayBuffer()):null;},
+ async paperBytes(key){const {data}=await bucket.download(`paper-v1/${key}.png`);return data?Buffer.from(await data.arrayBuffer()):null;},
+ async savePaper(key,bytes){const {error}=await bucket.upload(`paper-v1/${key}.png`,bytes,{contentType:'image/png',upsert:false,cacheControl:'31536000'});if(error&&!/already exists|duplicate/i.test(error.message))throw Error('Artwork delivery preparation failed');},
+ async deliveryURL(key){const cached=delivery.get(key);if(cached&&cached.expires>Date.now())return cached.url;
+  const {data,error}=await bucket.createSignedUrl(`paper-v1/${key}.png`,21600);if(error||!data?.signedUrl)return null;
+  if(delivery.size>=512)delivery.delete(delivery.keys().next().value);delivery.set(key,{url:data.signedUrl,expires:Date.now()+3600000});return data.signedUrl;},
  async list(prefix){const result=[];for(let offset=0;offset<2000;offset+=100){const {data,error}=await bucket.list(prefix,{limit:100,offset,sortBy:{column:'name',order:'asc'}});if(error)throw Error('Artwork queue read failed');result.push(...(data||[]).filter(x=>x.name.endsWith('.json')).map(x=>prefix+'/'+x.name));if(!data||data.length<100)break;}return result;}
 };}
 export function createDailyIllustrations({supabase,parseStories,store=illustrationStore(supabase),fetchImpl=fetch,trackUsage=async()=>{},now=Date.now,enabled=process.env.LOCAL_PREVIEW!=='1'&&process.env.WORLD_ILLUSTRATIONS_ENABLED!=='false',hasKey=()=>!!process.env.OPENAI_API_KEY,maxJobs=24,repairReviews=true,logger=console,trial=null}){
  const categories=[...new Set(['World News',...(trial?.categories||[])])];
  let draining,blocked=false,timer;const cache=new Map();
- const paperImage=createPaperCache(id=>store.bytes(id));
- const remember=(key,value)=>{if(cache.size>100)cache.delete(cache.keys().next().value);cache.set(key,value);return value;};
+ const paperImage=createPaperCache(id=>store.bytes(id),{readPrepared:store.paperBytes&&((id)=>store.paperBytes(id)),writePrepared:store.savePaper&&((id,bytes)=>store.savePaper(id,bytes))});
+ const remember=(key,value)=>{if(cache.size>=256)cache.delete(cache.keys().next().value);cache.set(key,value);return value;};
  const asset=async key=>cache.get(key)||await store.get(`assets/${key}.json`).then(a=>[VERSION,'world-illustration-low-v1'].includes(a?.version)?remember(key,a):null);
  async function paid(stage,body,record,job){const at=now();const response=await fetchImpl('https://api.openai.com/v1/'+(stage==='image'?'images/edits':'responses'),{method:'POST',headers:{Authorization:'Bearer '+process.env.OPENAI_API_KEY,'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(300000)});const data=await response.json();
   if(data.usage){const cost=tokenCost(stage,data.usage);const call={stage,usage:data.usage,costUSD:cost,elapsedMs:now()-at,requestId:response.headers.get('x-request-id')||data.id};record.calls.push(call);record.costUSD+=cost;await store.put(`claims/${job.key}.json`,record);await trackUsage({service:'openai',model:body.model,category:job.meta.category,time_slot:job.meta.timeSlot,language:'en',content_type:'world_illustration_'+stage,input_tokens:data.usage.input_tokens||0,output_tokens:data.usage.output_tokens||0,token_cost_usd:cost,search_cost_usd:0,estimated_cost_usd:cost,web_searches:0,provider_request_id:call.requestId,usage_metadata:{usage:data.usage,day:job.meta.day,artworkKey:job.key,quality:'low',size:'896x736',policy:VERSION,family:record.direction?.family},created_at:new Date(now()).toISOString()});}
@@ -70,6 +75,7 @@ export function createDailyIllustrations({supabase,parseStories,store=illustrati
    const regions=plan.regions.map(r=>({...r,at:Math.max(0,Math.min(.9,job.shortText.indexOf(r.trigger)/job.shortText.length))}));
    // First group is always visible. Subsequent reveals follow source phrase position.
    regions[0].at=0;
+   try{await paperImage(job.key);}catch{logger.warn('Artwork delivery preparation deferred');}
    const value={version:VERSION,family:direction.family,referenceHash:referenceHash(direction.family),direction,key:job.key,summary:job.shortText,regions,createdAt:now(),costUSD:record.costUSD};await store.put(`assets/${job.key}.json`,value,{exclusive:true});remember(job.key,value);record.status='ready';
   }catch(e){record.status='failed';record.error=/^provider_\d+$/.test(e.message)?e.message:'generation_failed';record.failureStage=record.stage;record.failureReason=['incomplete_response','Invalid art direction','Too many illustration elements','Art direction lacks source support','Sensitive story needs restrained treatment','Invalid illustration review','Invalid illustration reveal','Incomplete illustration coverage','image_missing'].includes(e.message)?e.message:'provider_or_storage_failure';if(/provider_(401|402|403|429)/.test(record.error))blocked=true;logger.warn('World illustration: '+record.error);}
   finally{record.elapsedMs=now()-record.startedAt;await store.put(`claims/${job.key}.json`,record);}
@@ -88,7 +94,17 @@ export function createDailyIllustrations({supabase,parseStories,store=illustrati
   }}void drain();}
  async function queueEdition(category,day,timeSlot,language){if(!enabled||!hasKey()||!categories.includes(category)||language!=='en')return;const {data,error}=await supabase.from('news_summaries').select(columns).eq('category',category).eq('day',day).eq('time_slot',timeSlot).eq('language',language).is('user_id',null).is('shared_key',null);if(error)throw Error('Artwork edition unavailable');await queueRows(data||[]);}
  async function reconcileLatest(){if(!enabled||!hasKey())return;const {data,error}=await supabase.from('news_summaries').select(columns).in('category',categories).eq('language','en').in('time_slot',['Morning','Evening','Daily']).gte('day',new Date(now()-7*864e5).toISOString().slice(0,10)).lte('day',spendDay(now())).is('user_id',null).is('shared_key',null).order('day',{ascending:false}).limit(384);if(error)throw Error('Artwork catch-up unavailable');const rows=(data||[]).filter(verified);const day=rows[0]?.day;await queueRows(rows.filter(r=>r.day===day));}
- async function lookup(meta,text){if(!enabled||!categories.includes(meta.category)||meta.language!=='en')return null;const row=await store.get(aliasPath(meta,text));if(!row||row.text!==normalize(text))return null;const recovery=await store.get(`recoveries/${row.key}.json`);const current=await asset(recovery?.key||row.key),value=current||(row.fallbackKey?await asset(row.fallbackKey):null);const pending=await store.get(`claims/${recovery?.key||row.key}.json`);return value?{text:normalize(text),status:'ready',artifact:{type:'illustration',policy:value.version,family:value.family||null,id:value.key,from:0,to:1,regions:value.regions,script:value.summary}}:{text:normalize(text),status:pending?.status==='running'?'pending':pending?.status||'pending',artifact:null};}
+ async function lookup(meta,text){
+  if(!enabled||!categories.includes(meta.category)||meta.language!=='en')return null;
+  const row=await store.get(aliasPath(meta,text));if(!row||row.text!==normalize(text))return null;
+  const recovery=await store.get(`recoveries/${row.key}.json`),current=await asset(recovery?.key||row.key);
+  const value=current||(row.fallbackKey?await asset(row.fallbackKey):null);
+  if(value){let imageUrl;try{imageUrl=await store.deliveryURL?.(value.key);}catch{}
+   return{text:normalize(text),status:'ready',artifact:{type:'illustration',policy:value.version,family:value.family||null,id:value.key,from:0,to:1,regions:value.regions,script:value.summary,...(imageUrl?{imageUrl}:{})}};
+  }
+  const pending=await store.get(`claims/${recovery?.key||row.key}.json`);
+  return{text:normalize(text),status:pending?.status==='running'?'pending':pending?.status||'pending',artifact:null};
+ }
  async function regenerateWithheld(keys=regeneration.keys){
   if(!enabled||!hasKey())return {queued:0};
   await store.prepare();let queued=0;
