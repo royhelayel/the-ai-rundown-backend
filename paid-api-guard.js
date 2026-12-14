@@ -21,7 +21,11 @@ export function createPaidAPIGuard({fetchImpl,control,healthy,storageHost,pollMs
   const timer=setInterval(()=>allowed().catch(()=>stop('generation_paused_or_unavailable')),pollMs);timer.unref?.();
   try{
    const response=await fetchImpl(input,{...init,redirect:'error',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(300000),...(init.signal?[init.signal]:[])])});
-   if(!response.ok)stop('provider_error');
+   if(!response.ok){
+    let refusal=false;
+    if(url.hostname==='api.openai.com'&&response.status===400){try{refusal=(await response.clone().json()).error?.code==='moderation_blocked';}catch{}}
+    if(!refusal)stop('provider_error'); // An explicit, non-billed safety refusal withholds only that story.
+   }
    // Streaming work remains guarded until its body has finished, not just until headers.
    if(response.body){let finished=false;const finish=()=>{if(!finished){finished=true;clearInterval(timer);active.delete(controller);}};const reader=response.body.getReader();return new Response(new ReadableStream({async pull(c){try{const part=await reader.read();if(part.done){finish();c.close();}else c.enqueue(part.value);}catch(e){finish();c.error(e);}},async cancel(reason){finish();await reader.cancel(reason);}}),{status:response.status,statusText:response.statusText,headers:response.headers});}
    clearInterval(timer);active.delete(controller);return response;

@@ -499,3 +499,14 @@ reuse a prior result. Storage failure aborts and trips the spending guard; no st
 paid calls or changes to generation flags. Morning is unaffected. Synthesise only new
 cards in Evening; existing content-addressed audio/art remains reusable. Do not enable
 additional illustration categories or Arabic as part of this cost optimization.
+
+## Owner-authorized December 14 English trial
+Roy requested exactly one English Morning cycle with image generation across all 16
+topics to measure cost/time/quality. generation_trial is a private armed -> running
+single-claim authorization, matched to execution context ID/date/slot/language/category
+and expiry. Unrelated routes, viewers, Arabic and automated calls cannot use it.
+All-topic queueing is scoped to TRIAL_DAY; existing artwork remains readable later.
+Limit:216 image jobs including bounded repairs, same review gates and $.03/job reservation.
+Do not enable GitHub workflows or evening automation. At trial end disable master spending
+and mark trial complete; never restart the full run to repair one failed category.
+Recorded Voyage embeddings and delayed illustration costs are included in trial accounting.

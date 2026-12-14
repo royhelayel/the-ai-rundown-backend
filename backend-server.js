@@ -1,3 +1,4 @@
+import {TRIAL_DAY,readTrial,permitsTrial,claimTrial} from './generation-trial.js';
 import {createEveningCheckpoints} from './evening-checkpoints.js';
 import {createPaidAPIGuard} from './paid-api-guard.js';
 import {audioRetentionPlan} from './tts-retention.js';
@@ -18,7 +19,7 @@ import{createStagedPilot}from'./storyboard-pilot/staged-run.js';
 import {createRepairV3} from './storyboard-pilot/repair-v3.js';
 import { createWorldPilot } from './storyboard-pilot/run.js';
 import { createStoryAnimations } from './story-animations.js';
-import { createUsageWriter, createTrackedAnthropicFetch, addAnthropicUsage, searchUsageRow, readAllUsage, summarizeUsage, withUsageContext } from './usage-accounting.js';
+import { createUsageWriter, createTrackedAnthropicFetch, addAnthropicUsage, searchUsageRow, readAllUsage, summarizeUsage, withUsageContext, currentUsageContext } from './usage-accounting.js';
 import { registerAudioProgressRoutes } from './audio-progress.js';
 import { SPOKEN_SUMMARY_STYLE } from './spoken-summary-style.js';
 import { confineCoverageLinks } from './coverage-links.js';
@@ -91,7 +92,9 @@ const paidAPIGuard=createPaidAPIGuard({fetchImpl:globalThis.fetch.bind(globalThi
  control:async()=>{
    if(process.env.PAID_API_ENABLED!=='true')return false; // Separate server-side kill switch; cannot be enabled by a public UI request.
    const {data,error}=await supabaseAdmin.from('app_settings').select('value').eq('key','generation_enabled').maybeSingle();
-   return !error && (data?.value===true || data?.value?.enabled===true);
+   if(error||!(data?.value===true||data?.value?.enabled===true))return false;
+   const trial=await readTrial(supabaseAdmin);
+   return trial?permitsTrial(trial,currentUsageContext()):true;
  },
  healthy:async()=>{
    const {error:readError}=await supabaseAdmin.from('api_usage').select('id').limit(1);
@@ -294,6 +297,7 @@ async function generateEmbedding(text) {
     });
     if (!res.ok) return null;
     const data = await res.json();
+    await trackVoyageUsage(data);
     return data.data?.[0]?.embedding || null;
   } catch { return null; }
 }
@@ -1550,6 +1554,7 @@ async function embedBatch(texts) {
           break;
         }
         const d = await r.json();
+        await trackVoyageUsage(d);
         // Take them in the order they came back. Keying on an `index` field returned nothing
         // when the field was absent, and a whole pool embedded to null without one error.
         const rows = d.data || [];
@@ -2637,6 +2642,11 @@ const GENERATE_STORIES_CONTENT = true;
 const eveningCheckpoint=createEveningCheckpoints({supabase:supabaseAdmin,revision:process.env.RENDER_GIT_COMMIT||'evening-reuse-v1',onStorageFailure:()=>paidAPIGuard.stop('checkpoint_storage_failure')});
 const writeUsage = createUsageWriter(supabaseAdmin);
 const trackUsage = async row => {const saved=await writeUsage(row);if(!saved)paidAPIGuard.stop('accounting_write_failed');return saved;};
+async function trackVoyageUsage(data){
+ const tokens=Number(data.usage?.total_tokens||0);if(!tokens)return;
+ const ctx=currentUsageContext(),cost=tokens*.02/1e6;
+ await trackUsage({service:'voyage',model:'voyage-3-lite',input_tokens:tokens,output_tokens:0,token_cost_usd:cost,search_cost_usd:0,estimated_cost_usd:cost,category:ctx.category||null,time_slot:ctx.timeSlot||null,language:ctx.language||null,content_type:'embeddings',usage_metadata:{day:ctx.day,price_per_million:.02},created_at:new Date().toISOString()});
+}
 const fetchAnthropic = createTrackedAnthropicFetch({ trackUsage });
 const storyAnimations = createStoryAnimations({
   enabled: false, // Roy reserved Anthropic credit for news; illustrated prototypes use image generation + Remotion.
@@ -2654,7 +2664,7 @@ const storyAnimations = createStoryAnimations({
 });
 storyAnimations.register(app);
 const illustrationParser=row=>{const full=parseStoriesForTTS(row.content||row.stories_content),cards=parseStoriesForTTS(row.stories_content);const norm=s=>s.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');const byHeadline=new Map(cards.map(st=>[norm(st.headline),st]));return full.map(st=>{const card=byHeadline.get(norm(st.headline))||st;const summary=buildStoryScript(card);return{headline:st.headline,summary,sourceText:storyEvidence(row.content||row.stories_content,st.headline,summary)};});};
-const worldIllustrations=createDailyIllustrations({supabase:supabaseAdmin,parseStories:illustrationParser,trackUsage});
+const worldIllustrations=createDailyIllustrations({supabase:supabaseAdmin,parseStories:illustrationParser,trackUsage,trial:{day:TRIAL_DAY,slot:'Morning',categories:DEFAULT_CATEGORIES,maxJobs:216}});
 worldIllustrations.register(app);
 const dailyMotion=createDailyMotion({supabase:supabaseAdmin,callStructured:callPilotStructured,externalLookup:worldIllustrations.lookup,skipGenerationCategories:['World News'],
   enabled:false, // Superseded paid pipeline: only World image generation is enabled during testing. Existing lookups remain available.
@@ -4938,6 +4948,14 @@ app.post('/api/generate/:timeSlot', async (req, res) => {
       return res.json({ status: 'skipped', message: `${slot.label}${langLabel} for ${targetDay} already generated today.` });
     }
 
+    let claimedTrial=null;
+    const configuredTrial=await readTrial(supabaseAdmin);
+    if(configuredTrial){
+      if(categories||isAuto)return res.status(423).json({error:'Only the authorized full English trial may run'});
+      try{claimedTrial=await claimTrial(supabaseAdmin,req.body?.trialId,{day:targetDay,slot:slot.label,language});}
+      catch(error){return res.status(423).json({error:error.message});}
+    }
+
     // Fire-and-forget — respond immediately so Render's proxy doesn't time out the
     // connection (it closes connections with no response after ~60-90 s).
     // The generation loop self-pings /health every 10 min to keep the dyno alive.
@@ -4946,7 +4964,7 @@ app.post('/api/generate/:timeSlot', async (req, res) => {
       message: `News generation started for ${slot.label}${langLabel}${catLabel} on ${targetDay}`,
       timestamp: new Date().toISOString()
     });
-    generateAllNewsForTimeSlot(slot.label, targetDay, language, categories)
+    withUsageContext({trialId:claimedTrial?.id,day:targetDay,timeSlot:slot.label,language},()=>generateAllNewsForTimeSlot(slot.label, targetDay, language, categories))
       .catch(err => console.error(`Generation failed for ${slot.label}${langLabel}:`, err.message));
   } catch (error) {
     res.status(500).json({

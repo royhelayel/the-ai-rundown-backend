@@ -6,6 +6,7 @@ export const CLAUDE_MODEL = 'claude-haiku-4-5-20251001';
 export const PRICES = { input: 1 / 1e6, output: 5 / 1e6, cache5m: 1.25 / 1e6,
   cache1h: 2 / 1e6, cacheRead: .1 / 1e6, anthropicSearch: .01, serperSearch: .001 };
 const context = new AsyncLocalStorage();
+export const currentUsageContext=()=>context.getStore()||{};
 export const withUsageContext = (details, work) => context.run({ ...context.getStore(), ...details }, work);
 const number = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0;
 
